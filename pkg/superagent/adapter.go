@@ -45,6 +45,9 @@ func (a *Adapter) Authenticate(ctx context.Context, s *postgres.Store, token str
 	if strings.HasPrefix(token, "sg_native_") {
 		return a.authenticateNative(ctx, s, token)
 	}
+	if strings.HasPrefix(token, gatewayPrefix) {
+		return a.authenticateGateway(ctx, s, token)
+	}
 	if !strings.HasPrefix(token, "sk_live_") {
 		return p, storage.ErrForbidden
 	}
@@ -256,11 +259,13 @@ func (a *Adapter) finding(ctx context.Context, tx pgx.Tx, p storage.Principal, r
 		if rep.Type != typ {
 			return storage.ErrConflict
 		}
-		// The legacy required user FK is attribution to the key creator, or an org
-		// owner when the key predates creator attribution. Actual actor is retained
-		// separately in transactional graph history and the submission evidence.
+		// The legacy required user FK is attribution to the OAuth user or key
+		// creator, or an org owner when the key predates creator attribution.
+		// Actual actor is retained separately in transactional graph history and
+		// the submission evidence.
+		keyID, userID := actorSuffix(p.ActorID, "api_key:"), actorSuffix(p.ActorID, "user:")
 		var creator string
-		err = tx.QueryRow(ctx, "SELECT coalesce((SELECT created_by FROM public.api_keys WHERE id::text=$1 AND organization_id=$2),(SELECT user_id FROM public.organization_members WHERE organization_id=$2 AND role='owner' ORDER BY created_at LIMIT 1))::text", strings.TrimPrefix(p.ActorID, "api_key:"), p.OrganizationID).Scan(&creator)
+		err = tx.QueryRow(ctx, "SELECT coalesce((SELECT user_id FROM public.organization_members WHERE organization_id=$2 AND user_id::text=$3),(SELECT created_by FROM public.api_keys WHERE id::text=$1 AND organization_id=$2),(SELECT user_id FROM public.organization_members WHERE organization_id=$2 AND role='owner' ORDER BY created_at LIMIT 1))::text", keyID, p.OrganizationID, userID).Scan(&creator)
 		if err != nil {
 			return fmt.Errorf("%w: organization needs an owner for legacy finding attribution", contracts.ErrInvalid)
 		}
@@ -269,7 +274,13 @@ func (a *Adapter) finding(ctx context.Context, tx pgx.Tx, p storage.Principal, r
 			products = append(products, map[string]string{"ecosystem": v.Package.Ecosystem, "package_name": v.Package.Name, "affected_versions": v.VulnerableVersionRange})
 		}
 		productJSON, _ := json.Marshal(products)
-		evidence, _ := json.Marshal(map[string]any{"security_graph_submission": f.Submission, "submitted_by_api_key": strings.TrimPrefix(p.ActorID, "api_key:"), "proposed_patch": f.Submission.ProposedPatch, "code_references": f.Submission.CodeReferences})
+		submission := map[string]any{"security_graph_submission": f.Submission, "proposed_patch": f.Submission.ProposedPatch, "code_references": f.Submission.CodeReferences}
+		if userID != "" {
+			submission["submitted_by_user"] = userID
+		} else {
+			submission["submitted_by_api_key"] = strings.TrimPrefix(p.ActorID, "api_key:")
+		}
+		evidence, _ := json.Marshal(submission)
 		_, err = tx.Exec(ctx, "INSERT INTO public."+s.finding+"(id,"+s.fk+",title,description,affected_products,cvss_vector,weakness,created_by,source,source_attempt_id,triage_status,triage_risk,triage_evidence) VALUES($1,$2,$3,$4,$5,'',$6,$7,'agent',$8,'new',$9,$10)", r.ID, f.ReportID, f.Title, f.Description, productJSON, strings.Join(f.CWEIDs, ", "), creator, "security-graph:"+p.ActorID+":"+f.Submission.ID, f.Severity, evidence)
 		if err != nil {
 			return err
@@ -334,3 +345,11 @@ func enqueue(ctx context.Context, tx pgx.Tx, p storage.Principal, f contracts.Fi
 }
 
 var _ postgres.Native = (*Adapter)(nil)
+
+// actorSuffix returns the identifier after prefix, or "" for another actor kind.
+func actorSuffix(actor, prefix string) string {
+	if !strings.HasPrefix(actor, prefix) {
+		return ""
+	}
+	return strings.TrimPrefix(actor, prefix)
+}

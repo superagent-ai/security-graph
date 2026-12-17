@@ -15,8 +15,10 @@ var (
 )
 
 type Principal struct {
-	OrganizationID  string   `json:"organization_id"`
-	ActorID         string   `json:"actor_id"`
+	OrganizationID string `json:"organization_id"`
+	ActorID        string `json:"actor_id"`
+	// ActorName labels user-attributed writes such as App finding comments.
+	ActorName       string   `json:"actor_name,omitempty"`
 	Scopes          []string `json:"scopes"`
 	AssetIDs        []string `json:"asset_ids"`
 	AllAssets       bool     `json:"all_assets"`
