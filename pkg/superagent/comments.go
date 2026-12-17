@@ -50,6 +50,11 @@ func (a *Adapter) comment(ctx context.Context, tx pgx.Tx, p storage.Principal, r
 	}
 	id := strings.TrimPrefix(r.ID, "comment:")
 	if expected == 0 {
+		// OAuth sessions write as their user; everything else as "API key".
+		if user := actorSuffix(p.ActorID, "user:"); user != "" && p.ActorName != "" {
+			_, err = tx.Exec(ctx, `INSERT INTO public.finding_comments(id,`+column+`,body,author_type,author_id,author_name) VALUES($1,$2,$3,'user',$4,$5)`, id, c.FindingID, c.Body, user, p.ActorName)
+			return err
+		}
 		_, err = tx.Exec(ctx, `INSERT INTO public.finding_comments(id,`+column+`,body,author_type,author_name) VALUES($1,$2,$3,'api_key','API key')`, id, c.FindingID, c.Body)
 		return err
 	}
